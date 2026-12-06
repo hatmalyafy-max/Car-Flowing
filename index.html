@@ -1626,6 +1626,7 @@ const CheckinPage = () => {
   const S = useCI(), [draft, setDraft] = useState(readDraft), [msg, setMsg] = useState('');
   useEffect(() => {
     if (!S.lists) loadCheckinLists().then(l => ciSet({ lists: l, listsErr: false })).catch(() => ciSet({ listsErr: true }));
+    if (!S.statuses) sb.from('statuses').select('id,name_en,name_ar,sort').eq('is_active', true).order('sort').then(r => ciSet({ statuses: r.error ? [] : (r.data || []) })).catch(() => ciSet({ statuses: [] }));
     if (!S.sdata) loadServices().then(d => ciSet({ sdata: d, sdataErr: false })).catch(() => ciSet({ sdataErr: true }));
   }, []);
   if (S.done) return html`<${SuccessStep} S=${S}/>`;
@@ -1655,7 +1656,7 @@ Object.assign(I18N.en, {
   'ci.presets': 'Quick presets', 'ci.svc_count': '{n} services selected across {d} departments', 'ci.svc_none': 'No service selected yet',
   'ci.review_h': 'Review and send', 'ci.review_d': 'Check the details before the car goes to the supervisors.',
   'ci.services': 'Services', 'ci.photos': 'Photos', 'ci.note': 'Note to supervisor', 'ci.note_hint': 'You can write the delivery time here. It is advice, not a rule.',
-  'ci.pin': 'Pin note to car', 'ci.pin_d': 'Pinned notes show prominently on every job card.', 'ci.urgent': 'Urgent', 'ci.urgent_d': 'Flag the car as an urgent rush order.',
+  'ci.pin': 'Pin note to car', 'ci.pin_d': 'Pinned notes show prominently on every job card.', 'ci.urgent': 'Urgent', 'ci.urgent_d': 'Flag the car as an urgent rush order.', 'ci.status_h': 'Car status', 'ci.normal': 'Normal',
   'ci.draft_save': 'Save as draft', 'ci.draft_saved': 'Draft saved. Photos are not saved in drafts.', 'ci.draft_fail': 'The draft could not be saved on this device.',
   'ci.draft_found': 'You have a saved draft. Photos must be added again.', 'ci.draft_restore': 'Restore draft', 'ci.draft_discard': 'Discard',
   'ci.ok_h': 'Car checked in', 'ci.ok_d': 'The car was added to Today and the supervisors were notified.', 'ci.ok_tasks': '{n} tasks ready',
@@ -1674,7 +1675,7 @@ Object.assign(I18N.ar, {
   'ci.presets': 'قوالب سريعة', 'ci.svc_count': 'تم اختيار {n} خدمات في {d} أقسام', 'ci.svc_none': 'لم تُختر أي خدمة بعد',
   'ci.review_h': 'المراجعة والإرسال', 'ci.review_d': 'راجع التفاصيل قبل أن تذهب السيارة إلى المشرفين.',
   'ci.services': 'الخدمات', 'ci.photos': 'الصور', 'ci.note': 'ملاحظة للمشرف', 'ci.note_hint': 'يمكنك كتابة موعد التسليم هنا. هو نصيحة وليس قاعدة.',
-  'ci.pin': 'تثبيت الملاحظة على السيارة', 'ci.pin_d': 'الملاحظة المثبتة تظهر بوضوح في كل بطاقة عمل.', 'ci.urgent': 'عاجل', 'ci.urgent_d': 'علّم السيارة كطلب عاجل.',
+  'ci.pin': 'تثبيت الملاحظة على السيارة', 'ci.pin_d': 'الملاحظة المثبتة تظهر بوضوح في كل بطاقة عمل.', 'ci.urgent': 'عاجل', 'ci.urgent_d': 'علّم السيارة كطلب عاجل.', 'ci.status_h': 'حالة السيارة', 'ci.normal': 'عادي',
   'ci.draft_save': 'حفظ كمسودة', 'ci.draft_saved': 'تم حفظ المسودة. الصور لا تُحفظ في المسودة.', 'ci.draft_fail': 'تعذّر حفظ المسودة على هذا الجهاز.',
   'ci.draft_found': 'لديك مسودة محفوظة. يجب إضافة الصور من جديد.', 'ci.draft_restore': 'استعادة المسودة', 'ci.draft_discard': 'تجاهل',
   'ci.ok_h': 'تم تسجيل السيارة', 'ci.ok_d': 'أُضيفت السيارة إلى اليوم وتم إشعار المشرفين.', 'ci.ok_tasks': '{n} مهام جاهزة',
@@ -1709,8 +1710,8 @@ Object.assign(I18N.ar, {
 /* @@END: i18n-svc */
 
 /* @@MODULE: checkin-send | step 11 */
-Object.assign(CI, { svc: [], det: {}, note: '', pin: false, urgent: false, sending: false, err: '', done: null, sdata: null, sdataErr: false });
-const csReset = () => ciSet({ svc: [], det: {}, note: '', pin: false, urgent: false, sending: false, err: '', done: null });
+Object.assign(CI, { svc: [], det: {}, note: '', pin: false, urgent: false, statusId: '', statuses: null, sending: false, err: '', done: null, sdata: null, sdataErr: false });
+const csReset = () => ciSet({ svc: [], det: {}, note: '', pin: false, urgent: false, statusId: '', sending: false, err: '', done: null });
 const loadServices = async () => {
   const [tp, it, dp, gr, go] = await Promise.all([
     sb.from('service_templates').select('id,name_en,name_ar,sort').eq('is_active', true).order('sort'),
@@ -1728,7 +1729,7 @@ const loadServices = async () => {
 };
 const svcName = s => (LANG === 'ar' && s.name_ar ? s.name_ar : s.name_en);
 // Drafts: one per user, in this browser only, never with photos (spec 4.2).
-const DRAFT_FIELDS = ['plate', 'makeId', 'makeOther', 'modelId', 'modelOther', 'yearSel', 'yearOlder', 'colourId', 'colourOther', 'svc', 'det', 'note', 'pin', 'urgent'];
+const DRAFT_FIELDS = ['plate', 'makeId', 'makeOther', 'modelId', 'modelOther', 'yearSel', 'yearOlder', 'colourId', 'colourOther', 'svc', 'det', 'note', 'pin', 'urgent', 'statusId'];
 const draftKey = () => 'qpx.draft.checkin.' + (Session.profile ? Session.profile.id : 'x');
 const saveDraft = () => { try { const o = {}; DRAFT_FIELDS.forEach(k => { o[k] = CI[k]; }); localStorage.setItem(draftKey(), JSON.stringify(o)); return true; } catch (e) { return false; } };
 const readDraft = () => { try { const v = localStorage.getItem(draftKey()); return v ? JSON.parse(v) : null; } catch (e) { return null; } };
@@ -1759,7 +1760,7 @@ const sendCar = async () => {
   const picked = D.services.filter(s => CI.svc.includes(s.key)), note = CI.note.trim();
   let res;
   try {
-    res = await sb.rpc('create_car_with_tasks', { p_plate: v.plate, p_make: v.make, p_model: v.model, p_year: v.year, p_colour: v.colour, p_is_urgent: CI.urgent,
+    res = await sb.rpc('create_car_with_tasks', { p_plate: v.plate, p_make: v.make, p_model: v.model, p_year: v.year, p_colour: v.colour, p_status_id: ((CI.statuses || []).some(x => x.id === CI.statusId) ? CI.statusId : null), p_is_urgent: CI.urgent,
       p_services: picked.map(s => svBuild(s, D)), p_note: note || null, p_pin_note: CI.pin && !!note });
   } catch (e) { res = { error: e }; }
   if (res.error) { ciSet({ sending: false, err: errKey(res.error) }); return; }
@@ -1834,7 +1835,15 @@ const ReviewStep = ({ S }) => {
     <${Textarea} id="ci-note" label=${t('ci.note')} optional=${t('common.optional')} maxlength="500" value=${S.note} onInput=${e => ciSet({ note: e.target.value.slice(0, 500) })}/>
     <p class="hint ci-cnt"><${Ltr}>${S.note.length}/500<//></p><p class="hint">${t('ci.note_hint')}</p>
     <${Checkbox} checked=${S.pin} disabled=${!S.note.trim()} onChange=${e => ciSet({ pin: e.target.checked })}>${t('ci.pin')} <span class="hint">${t('ci.pin_d')}</span><//>
-    <${Checkbox} checked=${S.urgent} onChange=${e => ciSet({ urgent: e.target.checked })}>${t('ci.urgent')} <span class="hint">${t('ci.urgent_d')}</span><//>
+    ${(() => {
+      const st = S.statuses || [], isU = x => String(x.name_en || '').trim().toLowerCase() === 'urgent', nm = x => (LANG === 'ar' && x.name_ar ? x.name_ar : x.name_en);
+      const pick = x => ciSet({ statusId: x ? x.id : '', urgent: !!x && isU(x) });
+      return html`<p class="small">${t('ci.status_h')}</p>
+      <div class="wrap" style="display:flex;flex-wrap:wrap;gap:8px">
+        <${Chip} selected=${!S.statusId && !S.urgent} onClick=${() => pick(null)}>${t('ci.normal')}<//>
+        ${!st.some(isU) && html`<${Chip} selected=${!S.statusId && S.urgent} onClick=${() => ciSet({ statusId: '', urgent: true })}>${t('ci.urgent')}<//>`}
+        ${st.map(x => html`<${Chip} key=${x.id} selected=${S.statusId === x.id} onClick=${() => pick(x)}>${nm(x)}<//>`)}</div>`;
+    })()}
     ${S.err && html`<${Banner} variant="error" title=${t(S.err)}/>`}<//>`;
 };
 const SuccessStep = ({ S }) => {
