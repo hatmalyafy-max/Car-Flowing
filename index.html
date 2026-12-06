@@ -2085,7 +2085,7 @@ const cdLoad = async (id, quiet) => {
     if (c.error) throw c.error;
     if (!c.data) { if (rq === CD.req) cdSet({ car: null, loading: false, err: 'cd.notfound' }); return; }
     const [tk, ph, nt] = await Promise.all([
-      sb.from('tasks').select('id,department_id,title,work_status,routing_state,assigned_to,due_at,completed_at,completed_by,cycle,priority,suggested_department_id,request_details,request_note,completion_note').eq('car_id', id).order('created_at'),
+      sb.from('tasks').select('id,department_id,title,work_status,routing_state,assigned_to,due_at,completed_at,completed_by,cycle,priority,suggested_department_id,requested_by_department_id,request_details,request_note,completion_note').eq('car_id', id).order('created_at'),
       sb.from('car_photos').select('storage_path').eq('car_id', id).order('created_at'),
       sb.rpc('get_car_notes', { p_car: id })]);
     if (tk.error) throw tk.error;
@@ -2297,7 +2297,7 @@ const RT_ERR = {
 
 /* @@MODULE: rt-data | step 15 */
 // Routing + schedule state for the car detail page. Every change goes through the database functions route_task / update_task_schedule.
-const RT = { sel: {}, tried: false, staff: [], counts: {}, busy: false, msg: '', sheet: null, listeners: new Set() };
+const RT = { sel: {}, dsel: {}, add: null, tried: false, staff: [], counts: {}, busy: false, msg: '', sheet: null, listeners: new Set() };
 const rtSet = patch => { Object.assign(RT, patch); RT.listeners.forEach(fn => fn()); };
 const useRT = () => {
   const [, bump] = useState(0);
@@ -2378,29 +2378,91 @@ const WhenFields = ({ w, set, id }) => {
       <div class="selwrap"><select class="ctl" aria-label=${t('rt.min')} value=${w.mm} disabled=${!w.hh} onChange=${e => set({ ...w, mm: e.target.value })}>${mins.map(m => html`<option key=${m} value=${m}>${m}</option>`)}</select></div></div><//></div>
     ${(w.date || w.hh) && html`<button type="button" class="rt-clear" onClick=${() => set({ date: '', hh: '', mm: '' })}>${t('rt.clear')}</button>`}</div>`;
 };
-const RouteCard = ({ x, R }) => {
-  const depts = (DIR.meta && DIR.meta.depts) || [], sg = depts.find(d => d.id === x.suggested_department_id), s = R.sel[x.id] || {}, set = p => rtSel(x.id, p);
-  const staff = R.staff.filter(u => u.department_id === s.dept), miss = R.tried && !s.dept, w = { date: s.date || '', hh: s.hh || '', mm: s.mm || '' };
-  return html`<${Card} class="rt-card"><div class="cd-row"><p class="sect">${x.title}</p>${s.dept ? html`<${StatusBadge} status="progress">${t('rt.ready')}<//>` : miss && html`<${StatusBadge} status="urgent">${t('rt.action')}<//>`}</div>
-    <${TaskDetails} x=${x}/>
-    ${sg && html`<p class="rt-sub cap"><${Icon} n="auto_awesome"/>${t('rt.suggested', { d: deptName(sg) })}</p>`}
+/* ---- Supervisor routing by department: the department is the one Management chose (locked). Options are folded under each department. ---- */
+const rtDept = x => ((RT.sel[x.id] || {}).dept) || x.suggested_department_id || '';
+// Only a task with no department, or one requested by an employee (a guess), can be moved to another department here.
+const rtCanPick = x => !x.suggested_department_id || !!x.requested_by_department_id;
+const rtGroups = tasks => { const g = []; tasks.filter(x => x.routing_state === 'awaiting').forEach(x => { const d = rtDept(x); let e = g.find(k => k.dept === d); if (!e) { e = { dept: d, tasks: [] }; g.push(e); } e.tasks.push(x); }); return g; };
+const rtDS = d => ({ prio: (CD.car && CD.car.is_urgent) ? 'urgent' : 'normal', user: null, date: '', hh: '', mm: '', ...(RT.dsel[d] || {}) });
+const rtDSet = (d, p) => rtSet({ dsel: { ...RT.dsel, [d]: { ...(RT.dsel[d] || {}), ...p } } });
+const rtDSetAll = (groups, p) => { const ds = { ...RT.dsel }; groups.forEach(g => { if (g.dept) ds[g.dept] = { ...(ds[g.dept] || {}), ...p }; }); rtSet({ dsel: ds }); };
+// only = one department id (send just that department now); null = send every department that is waiting.
+const rtSendDepts = async only => {
+  if (RT.busy) return;
+  const groups = rtGroups(CD.tasks).filter(g => !only || g.dept === only);
+  if (!groups.length) return;
+  if (groups.some(g => !g.dept)) { rtSet({ tried: true, msg: '' }); return; }
+  if (groups.some(g => whenIso(rtDS(g.dept)).state === 'bad')) { rtSet({ tried: true, msg: 'rt.time_need' }); return; }
+  rtSet({ busy: true, msg: '' });
+  try {
+    for (const g of groups) {
+      const s = rtDS(g.dept), w = whenIso(s);
+      for (const x of g.tasks) {
+        const res = await sb.rpc('route_task', { p_task: x.id, p_department: g.dept, p_user: s.user || null, p_priority: s.prio, p_due_at: w.state === 'ok' ? w.iso : null });
+        if (res.error) throw res.error;
+      }
+    }
+    rtSet({ sel: {}, tried: false, msg: 'rt.sent' });
+  } catch (e) { rtSet({ msg: rtErr(e) }); }
+  await cdLoad(CD.id, true); await rtLoad(); rtSet({ busy: false });
+};
+const DeptOptions = ({ g, R }) => {
+  const s = rtDS(g.dept), set = p => rtDSet(g.dept, p), staff = R.staff.filter(u => u.department_id === g.dept), w = { date: s.date, hh: s.hh, mm: s.mm };
+  return html`<details class="rt-opts"><summary style="cursor:pointer;padding:8px 0;font-weight:500">${t('rt.options')}</summary>
+    <p class="rt-lbl">${t('rt.tech')}</p><div class="dir-chips"><${Chip} selected=${!s.user} onClick=${() => set({ user: null })}>${t('rt.whole')}<//>${staff.map(u => html`<${Chip} key=${u.id} selected=${s.user === u.id} onClick=${() => set({ user: u.id })}>${u.full_name}<//>`)}</div>
+    <p class="rt-lbl">${t('rt.priority')}</p><${PrioSeg} v=${s.prio} set=${v => set({ prio: v })}/>
+    <p class="rt-lbl">${t('rt.due')} (${t('rt.due_opt')})</p><${WhenFields} id=${'rt-' + g.dept} w=${w} set=${p => set(p)}/></details>`;
+};
+const DeptGroup = ({ g, R }) => {
+  const depts = (DIR.meta && DIR.meta.depts) || [], d = depts.find(k => k.id === g.dept), miss = R.tried && !g.dept;
+  return html`<${Card} class="rt-card">
+    <div class="cd-row"><p class="sect">${g.dept ? deptName(d) : t('rt.no_dept')}</p><span class="cap muted">${t('rt.n', { n: g.tasks.length })}${g.dept && R.counts[g.dept] != null ? ' \u2022 ' + t('rt.waiting', { n: R.counts[g.dept] }) : ''}</span></div>
+    ${g.tasks.map(x => html`<div key=${x.id} style="padding:6px 0"><p style="font-weight:500">${x.title}</p><${TaskDetails} x=${x}/>
+      ${rtCanPick(x) && html`<div class="selwrap"><select class="ctl" aria-label=${t('rt.dept')} value=${rtDept(x)} onChange=${e => rtSel(x.id, { dept: e.target.value })}><option value="">${t('ci.choose')}</option>${depts.map(k => html`<option key=${k.id} value=${k.id}>${deptName(k)}</option>`)}</select></div>`}</div>`)}
+    ${miss && html`<div class="rt-err" role="alert"><${Icon} n="error"/>${t('rt.pick')}</div>`}
+    ${g.dept && html`<${DeptOptions} g=${g} R=${R}/>`}
+    <${Button} disabled=${R.busy || !g.dept} onClick=${() => rtSendDepts(g.dept)}>${t('rt.send_dept', { d: g.dept ? deptName(d) : '' })}<${Icon} n="send"/><//><//>`;
+};
+const AllOptions = ({ groups }) => {
+  const s = rtDS(groups[0].dept), w = { date: s.date, hh: s.hh, mm: s.mm }, set = p => rtDSetAll(groups, p);
+  return html`<details class="rt-opts"><summary style="cursor:pointer;padding:8px 0;font-weight:500">${t('rt.all_opts')}</summary>
+    <p class="rt-lbl">${t('rt.priority')}</p><${PrioSeg} v=${s.prio} set=${v => set({ prio: v })}/>
+    <p class="rt-lbl">${t('rt.due')} (${t('rt.due_opt')})</p><${WhenFields} id="rt-all" w=${w} set=${p => set(p)}/></details>`;
+};
+// The supervisor can add a task (or a whole new department) to a car, like Management does at check-in. It then waits to be sent like the others.
+const AddTaskSheet = ({ S, R }) => {
+  const a = R.add, depts = (DIR.meta && DIR.meta.depts) || [], set = p => rtSet({ add: { ...RT.add, ...p } });
+  const ok = !!a.dept && a.title.trim().length > 0 && !a.busy;
+  const save = async () => {
+    if (!ok) return;
+    set({ busy: true, msg: '' });
+    try {
+      const r = await sb.rpc('supervisor_add_task', { p_car: S.id, p_department: a.dept, p_title: a.title.trim(), p_note: a.note.trim() || null });
+      if (r.error) throw r.error;
+      await cdLoad(CD.id, true); rtSet({ add: null, msg: 'rt.added' });
+    } catch (e) { set({ busy: false, msg: rtErr(e) }); }
+  };
+  return html`<${BottomSheet} open=${true} onClose=${() => rtSet({ add: null })} title=${t('rt.add')} closeLabel=${t('common.close')} action=${html`<${Button} disabled=${!ok} onClick=${save}>${t('rt.add_save')}<//>`}>
+    ${a.msg && html`<${Banner} variant="warning" title=${t(a.msg)}/>`}
     <p class="rt-lbl">${t('rt.dept')}</p>
-    <div class="rt-grid">${depts.map(d => html`<button key=${d.id} type="button" aria-pressed=${s.dept === d.id} class=${cx('rt-dep', s.dept === d.id && 'on')} onClick=${() => set({ dept: d.id, user: null })}>
-      <b>${deptName(d)}${s.dept === d.id && html`<${Icon} n="check_circle"/>`}</b><small>${R.counts[d.id] == null ? '' : t('rt.waiting', { n: R.counts[d.id] })}</small></button>`)}</div>
-    ${s.dept && html`<p class="rt-lbl">${t('rt.tech')}</p><div class="dir-chips"><${Chip} selected=${!s.user} onClick=${() => set({ user: null })}>${t('rt.whole')}<//>${staff.map(u => html`<${Chip} key=${u.id} selected=${s.user === u.id} onClick=${() => set({ user: u.id })}>${u.full_name}<//>`)}</div>`}
-    <p class="rt-lbl">${t('rt.priority')}</p><${PrioSeg} v=${s.prio || 'normal'} set=${v => set({ prio: v })}/>
-    <p class="rt-lbl">${t('rt.due')} (${t('rt.due_opt')})</p><${WhenFields} id=${'rt-' + x.id} w=${w} set=${p => set(p)}/>
-    ${miss && html`<div class="rt-err" role="alert"><${Icon} n="error"/>${t('rt.pick')}</div>`}<//>`;
+    <div class="rt-grid">${depts.map(d => html`<button key=${d.id} type="button" aria-pressed=${a.dept === d.id} class=${cx('rt-dep', a.dept === d.id && 'on')} onClick=${() => set({ dept: d.id })}><b>${deptName(d)}${a.dept === d.id && html`<${Icon} n="check_circle"/>`}</b></button>`)}</div>
+    <${TextInput} id="rt-add-title" maxlength="120" label=${t('rt.add_title')} value=${a.title} onInput=${e => set({ title: e.target.value })}/>
+    <${Textarea} id="rt-add-note" label=${t('ci.note')} optional=${t('common.optional')} maxlength="1000" value=${a.note} onInput=${e => set({ note: e.target.value.slice(0, 1000) })}/><//>`;
 };
 const RouteSection = ({ S }) => {
-  const R = useRT(), mine = supv(), aw = S.tasks.filter(x => x.routing_state === 'awaiting');
-  useEffect(() => { if (mine) { rtSet({ sel: {}, tried: false, msg: '' }); rtLoad(); } }, [S.id]);
+  const R = useRT(), mine = supv(), groups = rtGroups(S.tasks), nAw = groups.reduce((n, g) => n + g.tasks.length, 0);
+  useEffect(() => { if (mine) { rtSet({ sel: {}, dsel: {}, tried: false, msg: '', add: null }); rtLoad(); } }, [S.id]);
   if (!mine) return null;
-  if (!aw.length) return html`<${SupActions} S=${S}/>`;
-  return html`<div class="stack"><${SupActions} S=${S}/><div class="cd-row"><h2 class="sect">${t('rt.h')}</h2><span class="cap muted">${t('rt.n', { n: aw.length })}</span></div>
-    ${aw.map(x => html`<${RouteCard} key=${x.id} x=${x} R=${R}/>`)}
-    <${Button} large disabled=${R.busy} onClick=${rtSend}>${t('rt.send')}<${Icon} n="send"/><//></div>`;
+  return html`<div class="stack"><${SupActions} S=${S}/>
+    <div class="cd-row"><h2 class="sect">${t('rt.h')}</h2><${Button} variant="secondary" onClick=${() => rtSet({ add: { dept: '', title: '', note: '', busy: false, msg: '' } })}><${Icon} n="add"/>${t('rt.add')}<//></div>
+    ${nAw === 0 && html`<p class="cap muted">${t('rt.none')}</p>`}
+    ${groups.length > 1 && html`<${AllOptions} groups=${groups}/>`}
+    ${groups.map(g => html`<${DeptGroup} key=${g.dept || 'none'} g=${g} R=${R}/>`)}
+    ${groups.length > 1 && html`<${Button} large disabled=${R.busy} onClick=${() => rtSendDepts(null)}>${t('rt.send_all')}<${Icon} n="send"/><//>`}
+    ${R.add && html`<${AddTaskSheet} S=${S} R=${R}/>`}</div>`;
 };
+Object.assign(I18N.en, { 'rt.add': 'Add task', 'rt.add_title': 'Task', 'rt.add_save': 'Add', 'rt.added': 'Task added', 'rt.send_dept': 'Send to {d}', 'rt.send_all': 'Send to all departments', 'rt.options': 'Options: technician, priority, due time', 'rt.all_opts': 'Same priority and due time for all departments', 'rt.no_dept': 'No department', 'rt.none': 'No tasks waiting to be sent.' });
+Object.assign(I18N.ar, { 'rt.add': 'إضافة مهمة', 'rt.add_title': 'المهمة', 'rt.add_save': 'إضافة', 'rt.added': 'تمت إضافة المهمة', 'rt.send_dept': 'إرسال إلى {d}', 'rt.send_all': 'إرسال لكل الأقسام', 'rt.options': 'خيارات: الفني والأولوية والموعد', 'rt.all_opts': 'نفس الأولوية والموعد لكل الأقسام', 'rt.no_dept': 'بدون قسم', 'rt.none': 'لا توجد مهام بانتظار الإرسال.' });
 const ScheduleSheet = ({ x, after, onClose }) => {
   const dep = ((DIR.meta && DIR.meta.depts) || []).find(d => d.id === x.department_id), p0 = ukParts(x.due_at), prio0 = x.priority === 'urgent' ? 'urgent' : 'normal';
   const [prio, setPrio] = useState(prio0), [w, setW] = useState({ date: p0.date, hh: p0.hh, mm: p0.mm }), [busy, setBusy] = useState(false), [msg, setMsg] = useState('');
@@ -2468,7 +2530,7 @@ const RT_ERR16 = {
 
 /* @@MODULE: page-transfer | step 16 */
 // Reassign / transfer (reason required, history shown) and request rework (note required). Sheets load their own data, so the car detail and the departments screen share them.
-const RT_OK = ['rt.sent', 'rt.saved', 'tr.done', 'rw.done'];
+const RT_OK = ['rt.sent', 'rt.added', 'rt.saved', 'tr.done', 'rw.done'];
 const dName = id => { const d = ((DIR.meta && DIR.meta.depts) || []).find(x => x.id === id); return d ? deptName(d) : '-'; };
 const loadNames = async ids => { const m = {}, u = Array.from(new Set(ids.filter(Boolean))); if (u.length) { const r = await sb.from('profiles').select('id,full_name').in('id', u); (r.data || []).forEach(p => { m[p.id] = p.full_name; }); } return m; };
 const TrItem = ({ x, P }) => html`<div class="tr-hist"><div class="cd-row"><b class="cap">${dName(x.from_department_id)} \u2192 ${dName(x.to_department_id)}</b><span class="hint"><${Ltr}>${formatDateTime(x.created_at)}<//></span></div>
